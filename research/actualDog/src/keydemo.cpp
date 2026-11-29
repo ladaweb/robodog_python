@@ -33,6 +33,7 @@
 #include <iomanip>
 #include <unordered_map>
 #include <cmath>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -244,6 +245,7 @@ public:
     uint64_t    stationHits     = 0;   // patrol sightings at the station
     uint64_t    offStationHits  = 0;   // patrol sightings away from it
     int         taskIndex       = -1;
+    std::string photo;                 // first-sighting photo, relative to the session dir
 
     nlohmann::json toJson() const {
         nlohmann::json j;
@@ -254,6 +256,7 @@ public:
         j["offStationHits"] = offStationHits;
         j["firstSeenNs"]    = firstSeenNs;
         j["lastSeenNs"]     = lastSeenNs;
+        j["photo"]          = photo;
 
         auto poseToJson = [](const poseDate &p) {
             nlohmann::json pj;
@@ -294,7 +297,7 @@ const char *const QR_CSV_HEADER =
     PATROL_COLS "target_waypoint_idx,at_stop,measuring,phase,qr_text,event_type,"
     "hit_count,task_index,task_list_locked,"
     "station_dist_m,at_station,nearest_station_idx,nearest_station_dist_m,"
-    "x,y,z,q_x,q_y,q_z,q_w";
+    "x,y,z,q_x,q_y,q_z,q_w,photo";
 const char *const NAV_CSV_HEADER =
     PATROL_COLS "waypoint_idx,event,goal_x,goal_y,robot_x,robot_y,robot_z,"
     "dist_to_goal_m,elapsed_s,detail";
@@ -401,7 +404,9 @@ private:
     void startQrScanner();
     void stopQrScanner();
     void qrScanLoop();
-    void saveOrUpdatePoseForQr(const std::string &qrText);
+    void saveOrUpdatePoseForQr(const std::string &qrText, const cv::Mat &frame);
+    std::string saveFirstSightingPhoto(const std::string &qrText, uint64_t ts,
+                                       const cv::Mat &frame);
     void saveQrPoseListToFile(bool verbose = true);
     void clearAllSavedPoses();
     void stopRobotNow();
@@ -513,6 +518,7 @@ void TestClient::openMetrics() {
     makeDir(METRICS_ROOT);
     metricsDir = METRICS_ROOT + "/session_" + timestampForFilename();
     makeDir(metricsDir);
+    makeDir(metricsDir + "/photos");
 
     struct { CsvLog *log; const char *name; const char *header; int flushEvery; } files[] = {
         {&poseCsv,    "pose_trace.csv",      POSE_CSV_HEADER,    20},  // 10 Hz, flush ~2 s
@@ -1369,7 +1375,30 @@ void TestClient::saveQrPoseListToFile(bool verbose) {
     }
 }
 
-void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
+// Save the raw camera frame of a marker's first sighting as a JPEG.
+// Returns the path relative to the session directory, or "" on failure.
+std::string TestClient::saveFirstSightingPhoto(const std::string &qrText, uint64_t ts,
+                                               const cv::Mat &frame) {
+    if (frame.empty()) return "";
+    std::string safe;
+    for (char c : qrText) {
+        bool ok = std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_';
+        safe += ok ? c : '_';
+        if (safe.size() >= 40) break;
+    }
+    if (safe.empty()) safe = "qr";
+    const std::string rel = "photos/qr_" + safe + "_" + std::to_string(ts) + ".jpg";
+    try {
+        if (cv::imwrite(metricsDir + "/" + rel, frame)) return rel;
+    } catch (const cv::Exception &e) {
+        std::cerr << "[ERROR] Photo save failed: " << e.what() << std::endl;
+        return "";
+    }
+    std::cerr << "[ERROR] Photo save failed: " << metricsDir << "/" << rel << std::endl;
+    return "";
+}
+
+void TestClient::saveOrUpdatePoseForQr(const std::string &qrText, const cv::Mat &frame) {
     poseDate poseSnapshot = getCurPose();
     uint64_t ts = nowNanos();
 
@@ -1391,7 +1420,8 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
 
     // Distance to this marker's own station and to the nearest station.
     // Caller holds taskMutex.
-    auto writeQrRow = [&](const char *eventType, uint64_t hitCount, int taskIndex) {
+    auto writeQrRow = [&](const char *eventType, uint64_t hitCount, int taskIndex,
+                          const std::string &photo = std::string()) {
         float stationDist = -1.0f;
         if (taskIndex >= 0 && taskIndex < static_cast<int>(poseList.size()))
             stationDist = planarDist(poseSnapshot, poseList[taskIndex]);
@@ -1418,7 +1448,7 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
         if (nearestDist >= 0.0f) row << nearestDist;
         row << ',' << poseSnapshot.x << ',' << poseSnapshot.y << ',' << poseSnapshot.z << ','
             << poseSnapshot.q_x << ',' << poseSnapshot.q_y << ','
-            << poseSnapshot.q_z << ',' << poseSnapshot.q_w;
+            << poseSnapshot.q_z << ',' << poseSnapshot.q_w << ',' << csvEscape(photo);
         qrCsv.writeRow(row.str());
         return std::make_pair(atStation, stationDist);
     };
@@ -1488,11 +1518,14 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
         newRec.lastSeenNs  = ts;
         newRec.hitCount    = 1;
         newRec.taskIndex   = -1;
+        newRec.photo       = saveFirstSightingPhoto(qrText, ts, frame);
         qrPoseList.push_back(newRec);
-        writeQrRow("first_locked", newRec.hitCount, newRec.taskIndex);
+        writeQrRow("first_locked", newRec.hitCount, newRec.taskIndex, newRec.photo);
         std::cout << "[QR DETECTED] " << qrText
                   << " (observation only, task list locked)"
                   << progressTag() << std::endl;
+        if (!newRec.photo.empty())
+            std::cout << "[QR PHOTO] " << metricsDir << "/" << newRec.photo << std::endl;
         poseSnapshot.printInfo();
         saveQrPoseListToFile(true);
         return;
@@ -1506,11 +1539,14 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
     newRec.lastSeenNs  = ts;
     newRec.hitCount    = 1;
     newRec.taskIndex   = static_cast<int>(poseList.size());
+    newRec.photo       = saveFirstSightingPhoto(qrText, ts, frame);
     poseList.push_back(poseSnapshot);
     qrPoseList.push_back(newRec);
-    writeQrRow("first_added", newRec.hitCount, newRec.taskIndex);
+    writeQrRow("first_added", newRec.hitCount, newRec.taskIndex, newRec.photo);
 
     std::cout << "[QR DETECTED] " << qrText << " (first sighting, added to task list)" << std::endl;
+    if (!newRec.photo.empty())
+        std::cout << "[QR PHOTO] " << metricsDir << "/" << newRec.photo << std::endl;
     poseSnapshot.printInfo();
     saveQrPoseListToFile(true);
 }
@@ -1554,7 +1590,7 @@ void TestClient::qrScanLoop() {
         std::string qrText = qrDetector.detectAndDecode(frame, points);
 
         if (!qrText.empty()) {
-            saveOrUpdatePoseForQr(qrText);
+            saveOrUpdatePoseForQr(qrText, frame);
         }
 
         auto now = std::chrono::steady_clock::now();

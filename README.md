@@ -222,6 +222,10 @@ Every file starts with the same patrol columns:
 
 The number of waypoints does not need to be known in advance: the circuit is built from the waypoint list when `d` is pressed. A QR row is tagged with the goal being executed when the frame was decoded. `pose_trace.csv` is flushed every 20 rows (about 2 s); the other files are flushed on every row, so they are complete after Ctrl+C. Console `[NAV]` and `[QR DETECTED]` lines also end with a tag such as `[patrol 1 loop 2 visit 3/4]`.
 
+### First-sighting photos
+
+The first time each QR code is seen (`first_added` during teaching, `first_locked` during a patrol), the raw camera frame is saved as a JPEG in the session's `photos/` folder, for example `photos/qr_Marker_2_1764361234567890123.jpg`. Only the first sighting is saved, never every frame. The path, relative to the session folder, is stored as `photo` in `qr_poses.json` and in the `photo` column of `qr_events.csv`. Pressing `f` clears the QR records, so markers seen again afterwards get a new photo.
+
 ### Station gating
 
 During a patrol, a QR sighting only counts as a station record when the robot is within 0.5 m of that marker's registered waypoint (`STATION_GATE_RADIUS_M`). Every sighting is still written to `qr_events.csv`, with `station_dist_m`, `at_station`, `nearest_station_idx` and `nearest_station_dist_m`, so en route sightings can still be analysed. Only station sightings update the marker's `lastPose` in `qr_poses.json`, which also records `stationHits` and `offStationHits`. During the teaching pass there is no gating: the waypoint follows the marker as before.
