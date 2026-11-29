@@ -118,7 +118,7 @@ Before lab experiments, obstacle avoidance, robot movement, and object recogniti
 `keyDemo` is built inside the Unitree SLAM module on the Jetson:
 
 ```bash
-cp research/actualDog/src/keyDemo.cpp /unitree/module/unitree_slam/example/src/keyDemo.cpp
+cp research/actualDog/src/keydemo.cpp /unitree/module/unitree_slam/example/src/keyDemo.cpp
 cp research/actualDog/resources/CMakeLists.txt /unitree/module/unitree_slam/example/CMakeLists.txt
 
 cd /unitree/module/unitree_slam/example
@@ -188,6 +188,25 @@ Replace `eth0` with your interface name if it is different.
 3. Drive the robot past each QR marker. Each new marker is added as a waypoint.
 4. Press `d` to lock the list and start autonomous patrol.
 5. Stop the run when finished. The goal in progress at that moment is excluded from analysis.
+
+### CSV logs
+
+Each `keyDemo` start writes two CSV files to `/home/unitree/keydemo_logs/`, named with the start time:
+
+- `nav_events_YYYYmmdd_HHMMSS.csv`: one row per navigation event (`dispatch`, `dwell_start`, `dwell_reset`, `pending`, `arrived`, `timeout`, `nav_call_failed`, `stopped`, `loop_complete`) with the robot pose and distance to the target waypoint.
+- `qr_detections_YYYYmmdd_HHMMSS.csv`: one row per decoded QR frame with the robot's SLAM pose and `phase` (`teaching`, `patrol`, `locked_idle`).
+
+Both files carry the same patrol columns:
+
+| Column | Meaning |
+|---|---|
+| `patrol_id` | Increments each time `d` is pressed (0 = no patrol started yet) |
+| `loop_id` | Pass through the circuit, starting at 1 (0 = not patrolling) |
+| `visit_in_loop` | Position in the circuit order, e.g. A, B, C, B gives 1 to 4 (0 = not patrolling) |
+| `visits_per_loop` | Length of the circuit order (4 for three waypoints, 2 for two) |
+| `goal_seq`, `waypoint_idx` | Goal sequence number and target waypoint, matching the `[NAV]` console lines |
+
+A QR row is tagged with the goal being executed when the frame was decoded. Rows are flushed immediately, so the files are complete after Ctrl+C. Console `[NAV]` and `[QR DETECTED]` lines also end with a tag such as `[patrol 1 loop 2 visit 3/4]`.
 
 ---
 

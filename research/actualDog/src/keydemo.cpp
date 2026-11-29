@@ -16,6 +16,13 @@
 #include <fstream>
 #include <iomanip>
 #include <unordered_map>
+#include <cmath>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define SlamInfoTopic     "rt/slam_info"
 #define SlamKeyInfoTopic  "rt/slam_key_info"
@@ -30,6 +37,61 @@ static uint64_t nowNanos() {
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
+
+// Quote a CSV field only when it needs it (QR text can contain commas/quotes).
+static std::string csvEscape(const std::string &s) {
+    if (s.find_first_of(",\"\n\r") == std::string::npos) return s;
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+static std::string timestampForFilename() {
+    std::time_t t = std::time(nullptr);
+    std::tm tmLocal{};
+    localtime_r(&t, &tmLocal);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tmLocal);
+    return std::string(buf);
+}
+
+// Thread-safe CSV file. Every row is flushed so the file is complete even
+// when the run is ended with Ctrl+C.
+class CsvLog {
+public:
+    bool open(const std::string &path, const std::string &header) {
+        std::lock_guard<std::mutex> lock(m);
+        f.open(path, std::ios::out | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f << header << '\n';
+        f.flush();
+        return true;
+    }
+    void writeRow(const std::string &row) {
+        std::lock_guard<std::mutex> lock(m);
+        if (!f.is_open()) return;
+        f << row << '\n';
+        f.flush();
+    }
+private:
+    std::ofstream f;
+    std::mutex m;
+};
+
+// Where the robot is in the patrol. loopId/visitInLoop are 1-based;
+// 0 means no patrol is running (teaching pass or idle).
+struct PatrolProgress {
+    int      patrolId      = 0;   // increments on every 'd' press
+    int      loopId        = 0;   // which pass through the circuit
+    int      visitInLoop   = 0;   // position in the circuit order (A,B,C,B -> 1..4)
+    int      visitsPerLoop = 0;
+    int      waypointIdx   = -1;  // waypoint currently being navigated to
+    uint64_t goalSeq       = 0;
+};
 
 class poseDate {
 public:
@@ -111,6 +173,15 @@ const int32_t ROBOT_API_ID_PAUSE_NAV            = 1201;
 const int32_t ROBOT_API_ID_RESUME_NAV           = 1202;
 
 const std::string QR_POSE_FILE = "/home/unitree/qr_poses.json";
+const std::string CSV_LOG_DIR  = "/home/unitree/keydemo_logs";
+
+const char *NAV_CSV_HEADER =
+    "wall_time_ns,patrol_id,loop_id,visit_in_loop,visits_per_loop,goal_seq,"
+    "waypoint_idx,event,x,y,z,dist_m,elapsed_s,note";
+const char *QR_CSV_HEADER =
+    "wall_time_ns,patrol_id,loop_id,visit_in_loop,visits_per_loop,goal_seq,"
+    "target_waypoint_idx,phase,qr_text,hit_count,task_index,"
+    "x,y,z,q_x,q_y,q_z,q_w";
 
 class TestClient : public Client {
 private:
@@ -141,6 +212,24 @@ private:
 
     std::mutex poseMutex;
     std::mutex taskMutex;
+
+    std::mutex     progressMutex;
+    PatrolProgress progress;
+    int            patrolCounter = 0;
+
+    CsvLog navCsv;
+    CsvLog qrCsv;
+
+    void openCsvLogs();
+    PatrolProgress getProgress();
+    void setProgress(const PatrolProgress &pp);
+    std::string progressTag();
+    poseDate getCurPose();
+    void logNavEvent(const PatrolProgress &pp, const char *event,
+                     const poseDate &robotPose, double distM,
+                     double elapsedS, const std::string &note = "");
+    void logQrDetection(const std::string &qrText, uint64_t hitCount,
+                        int taskIndex, const poseDate &pose, uint64_t ts);
 
     void startQrScanner();
     void stopQrScanner();
@@ -227,10 +316,92 @@ void TestClient::Init() {
     UT_ROBOT_CLIENT_REG_API_NO_PROI(ROBOT_API_ID_END_MAPPING_PL);
     UT_ROBOT_CLIENT_REG_API_NO_PROI(ROBOT_API_ID_START_RELOCATION_PL);
     clearAllSavedPoses();
+    openCsvLogs();
+}
+
+void TestClient::openCsvLogs() {
+    if (mkdir(CSV_LOG_DIR.c_str(), 0755) != 0 && errno != EEXIST) {
+        std::cerr << "[ERROR] Cannot create " << CSV_LOG_DIR << ": "
+                  << std::strerror(errno) << std::endl;
+    }
+    const std::string stamp   = timestampForFilename();
+    const std::string navPath = CSV_LOG_DIR + "/nav_events_"    + stamp + ".csv";
+    const std::string qrPath  = CSV_LOG_DIR + "/qr_detections_" + stamp + ".csv";
+
+    if (navCsv.open(navPath, NAV_CSV_HEADER))
+        std::cout << "[INFO] Navigation CSV: " << navPath << std::endl;
+    else
+        std::cerr << "[ERROR] Failed to open " << navPath << std::endl;
+
+    if (qrCsv.open(qrPath, QR_CSV_HEADER))
+        std::cout << "[INFO] QR detection CSV: " << qrPath << std::endl;
+    else
+        std::cerr << "[ERROR] Failed to open " << qrPath << std::endl;
+}
+
+PatrolProgress TestClient::getProgress() {
+    std::lock_guard<std::mutex> lock(progressMutex);
+    return progress;
+}
+
+void TestClient::setProgress(const PatrolProgress &pp) {
+    std::lock_guard<std::mutex> lock(progressMutex);
+    progress = pp;
+}
+
+// Suffix for console lines, e.g. " [patrol 1 loop 2 visit 3/4]".
+std::string TestClient::progressTag() {
+    PatrolProgress pp = getProgress();
+    if (pp.loopId == 0) return "";
+    std::ostringstream s;
+    s << " [patrol " << pp.patrolId << " loop " << pp.loopId
+      << " visit " << pp.visitInLoop << "/" << pp.visitsPerLoop << "]";
+    return s.str();
+}
+
+poseDate TestClient::getCurPose() {
+    std::lock_guard<std::mutex> lock(poseMutex);
+    return curPose;
+}
+
+void TestClient::logNavEvent(const PatrolProgress &pp, const char *event,
+                             const poseDate &robotPose, double distM,
+                             double elapsedS, const std::string &note) {
+    std::ostringstream row;
+    row << nowNanos() << ',' << pp.patrolId << ',' << pp.loopId << ','
+        << pp.visitInLoop << ',' << pp.visitsPerLoop << ',' << pp.goalSeq << ','
+        << pp.waypointIdx << ',' << event << ','
+        << std::fixed << std::setprecision(4)
+        << robotPose.x << ',' << robotPose.y << ',' << robotPose.z << ',';
+    if (distM >= 0.0) row << distM;
+    row << ',' << std::setprecision(2) << elapsedS << ',' << csvEscape(note);
+    navCsv.writeRow(row.str());
+}
+
+void TestClient::logQrDetection(const std::string &qrText, uint64_t hitCount,
+                                int taskIndex, const poseDate &pose, uint64_t ts) {
+    PatrolProgress pp = getProgress();
+    const char *phase = navigationActive.load() ? "patrol"
+                      : taskListLocked.load()   ? "locked_idle"
+                                                : "teaching";
+    std::ostringstream row;
+    row << ts << ',' << pp.patrolId << ',' << pp.loopId << ','
+        << pp.visitInLoop << ',' << pp.visitsPerLoop << ',' << pp.goalSeq << ','
+        << pp.waypointIdx << ',' << phase << ',' << csvEscape(qrText) << ','
+        << hitCount << ',' << taskIndex << ','
+        << std::fixed << std::setprecision(4)
+        << pose.x << ',' << pose.y << ',' << pose.z << ','
+        << pose.q_x << ',' << pose.q_y << ',' << pose.q_z << ',' << pose.q_w;
+    qrCsv.writeRow(row.str());
 }
 
 void TestClient::taskThreadRun() {
     taskThreadStop();
+    {
+        PatrolProgress pp;
+        pp.patrolId = ++patrolCounter;
+        setProgress(pp);
+    }
     navigationActive = true;
     taskListLocked = true;
     std::cout << "[INFO] Task list LOCKED. QR sightings are observation-only." << std::endl;
@@ -266,16 +437,39 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
     const float ARRIVAL_RADIUS_M = 0.20f;
     const int   ARRIVAL_DWELL_S  = 3;
 
+    const int visitsPerLoop = static_cast<int>(order.size());
+    const int patrolId      = getProgress().patrolId;
+
+    auto distTo = [&](const poseDate &p, int i) {
+        float dx = p.x - waypoints[i].x;
+        float dy = p.y - waypoints[i].y;
+        return std::sqrt(dx * dx + dy * dy);
+    };
+
     size_t step = 0;
     while (threadControl) {
         int idx = order[step % order.size()];
 
         uint64_t mySeq = goalSeq.fetch_add(1) + 1;
 
+        PatrolProgress pp;
+        pp.patrolId      = patrolId;
+        pp.loopId        = static_cast<int>(step / order.size()) + 1;
+        pp.visitInLoop   = static_cast<int>(step % order.size()) + 1;
+        pp.visitsPerLoop = visitsPerLoop;
+        pp.waypointIdx   = idx;
+        pp.goalSeq       = mySeq;
+        setProgress(pp);
+
         std::cout << "[NAV] Dispatching goal seq=" << mySeq
                   << " to waypoint idx=" << idx
                   << " (x=" << waypoints[idx].x
-                  << ", y=" << waypoints[idx].y << ")" << std::endl;
+                  << ", y=" << waypoints[idx].y << ")"
+                  << progressTag() << std::endl;
+        {
+            poseDate p = getCurPose();
+            logNavEvent(pp, "dispatch", p, distTo(p, idx), 0.0);
+        }
 
         int32_t statusCode = Call(
             ROBOT_API_ID_POSE_NAV_PL, waypoints[idx].toJsonStr(), data);
@@ -286,6 +480,9 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
         if (statusCode != 0) {
             std::cout << "\033[31m[NAV] Nonzero status, aborting patrol.\033[0m"
                       << std::endl;
+            poseDate p = getCurPose();
+            logNavEvent(pp, "nav_call_failed", p, distTo(p, idx), 0.0,
+                        "statusCode=" + std::to_string(statusCode));
             break;
         }
 
@@ -297,20 +494,18 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
         bool distanceArrived = false;
         while (threadControl && arrivedSeq.load() < mySeq && !distanceArrived) {
             auto now = std::chrono::steady_clock::now();
+            double elapsedS = std::chrono::duration<double>(now - start).count();
+
+            poseDate p = getCurPose();
+            float dist = distTo(p, idx);
+
             if (now > deadline) {
                 std::cout << "\033[31m[NAV] Timeout 120s on seq=" << mySeq
-                          << " waypoint=" << idx << "\033[0m" << std::endl;
+                          << " waypoint=" << idx << "\033[0m"
+                          << progressTag() << std::endl;
+                logNavEvent(pp, "timeout", p, dist, elapsedS);
                 break;
             }
-
-            poseDate p;
-            {
-                std::lock_guard<std::mutex> lock(poseMutex);
-                p = curPose;
-            }
-            float dx = p.x - waypoints[idx].x;
-            float dy = p.y - waypoints[idx].y;
-            float dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist <= ARRIVAL_RADIUS_M) {
                 if (insideSince == std::chrono::steady_clock::time_point::max()) {
@@ -318,6 +513,7 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
                     std::cout << "[NAV] Robot within " << dist
                               << "m of waypoint " << idx
                               << ", starting dwell timer" << std::endl;
+                    logNavEvent(pp, "dwell_start", p, dist, elapsedS);
                 }
                 auto dwell = std::chrono::duration_cast<std::chrono::seconds>(
                     now - insideSince).count();
@@ -332,6 +528,7 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
                 if (insideSince != std::chrono::steady_clock::time_point::max()) {
                     std::cout << "[NAV] Robot moved outside " << ARRIVAL_RADIUS_M
                               << "m (dist=" << dist << "m). Reset dwell." << std::endl;
+                    logNavEvent(pp, "dwell_reset", p, dist, elapsedS);
                     insideSince = std::chrono::steady_clock::time_point::max();
                 }
             }
@@ -343,25 +540,55 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
                 std::cout << "[NAV] Still waiting for arrival on seq=" << mySeq
                           << " waypoint=" << idx
                           << " (elapsed " << elapsed << "s, dist=" << dist << "m)"
-                          << std::endl;
+                          << progressTag() << std::endl;
+                logNavEvent(pp, "pending", p, dist, elapsedS);
                 lastHeartbeat = now;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 
-        if (!threadControl) break;
+        if (!threadControl) {
+            poseDate p = getCurPose();
+            double elapsedS = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+            logNavEvent(pp, "stopped", p, distTo(p, idx), elapsedS,
+                        "operator stop, goal in progress");
+            break;
+        }
 
-        if (arrivedSeq.load() >= mySeq) {
-            std::cout << "[NAV] Arrived at waypoint " << idx
-                      << " (seq=" << mySeq << ", via SLAM confirmation)" << std::endl;
-        } else if (distanceArrived) {
-            std::cout << "[NAV] Arrived at waypoint " << idx
-                      << " (seq=" << mySeq << ", via distance fallback)" << std::endl;
-            arrivedSeq.store(mySeq);
+        {
+            poseDate p = getCurPose();
+            double elapsedS = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+            if (arrivedSeq.load() >= mySeq) {
+                std::cout << "[NAV] Arrived at waypoint " << idx
+                          << " (seq=" << mySeq << ", via SLAM confirmation)"
+                          << progressTag() << std::endl;
+                logNavEvent(pp, "arrived", p, distTo(p, idx), elapsedS,
+                            "slam_task_result");
+            } else if (distanceArrived) {
+                std::cout << "[NAV] Arrived at waypoint " << idx
+                          << " (seq=" << mySeq << ", via distance fallback)"
+                          << progressTag() << std::endl;
+                logNavEvent(pp, "arrived", p, distTo(p, idx), elapsedS,
+                            "distance_dwell");
+                arrivedSeq.store(mySeq);
+            }
+        }
+
+        if (pp.visitInLoop == visitsPerLoop) {
+            std::cout << "[NAV] Completed loop " << pp.loopId
+                      << " of patrol " << patrolId << std::endl;
+            logNavEvent(pp, "loop_complete", getCurPose(), -1.0, 0.0);
         }
         ++step;
     }
 
+    {
+        PatrolProgress idle;
+        idle.patrolId = patrolId;
+        setProgress(idle);
+    }
     navigationActive = false;
     prom.set_value();
     std::cout << "------>>> Execute task finished <<<------" << std::endl;
@@ -575,9 +802,11 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
                 !taskListLocked.load()) {
                 poseList[rec.taskIndex] = poseSnapshot;
             }
+            logQrDetection(qrText, rec.hitCount, rec.taskIndex, poseSnapshot, ts);
             if (shouldLog) {
                 std::cout << "[QR DETECTED] " << qrText
-                          << " (hit #" << rec.hitCount << ")" << std::endl;
+                          << " (hit #" << rec.hitCount << ")"
+                          << progressTag() << std::endl;
                 poseSnapshot.printInfo();
             }
             saveQrPoseListToFile(shouldLog);
@@ -595,8 +824,10 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
         newRec.hitCount    = 1;
         newRec.taskIndex   = -1;
         qrPoseList.push_back(newRec);
+        logQrDetection(qrText, newRec.hitCount, newRec.taskIndex, poseSnapshot, ts);
         std::cout << "[QR DETECTED] " << qrText
-                  << " (observation only, task list locked)" << std::endl;
+                  << " (observation only, task list locked)"
+                  << progressTag() << std::endl;
         poseSnapshot.printInfo();
         saveQrPoseListToFile(true);
         return;
@@ -612,6 +843,7 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
     newRec.taskIndex   = static_cast<int>(poseList.size());
     poseList.push_back(poseSnapshot);
     qrPoseList.push_back(newRec);
+    logQrDetection(qrText, newRec.hitCount, newRec.taskIndex, poseSnapshot, ts);
 
     std::cout << "[QR DETECTED] " << qrText << " (first sighting, added to task list)" << std::endl;
     poseSnapshot.printInfo();
