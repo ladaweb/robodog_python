@@ -67,6 +67,7 @@ Other paper materials:
     │   ├── src/          # C++ operation-layer code (keyDemo and earlier versions)
     │   └── resources/    # CMakeLists for keyDemo, example QR pose file, example map
     ├── logs/             # Operation-layer and navigation-layer logs for the paper
+    ├── radiation/        # Detector logger, fake data, dwell join and change test (see its README)
     ├── demos/            # Demo recording
     ├── reports/          # Progress reports
     ├── detect_qr.py, qr_detection_standing.py   # Standalone QR detection tests
