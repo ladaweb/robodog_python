@@ -181,32 +181,70 @@ cd /unitree/module/unitree_slam/bin
 
 Replace `eth0` with your interface name if it is different.
 
+To hold still for a measurement at every waypoint arrival, pass the dwell time in seconds as a second argument:
+
+```bash
+./keyDemo eth0 60     # 60 s measurement dwell at every arrival
+```
+
+Without the second argument (or with `0`) there is no measurement dwell, which matches the runs in the paper.
+
 ### Running a patrol (as in the paper)
 
 1. Map the area once: press `q`, drive the robot through the area, then press `w` to save the map.
 2. Place the robot on the starting mark at the map origin and press `a` to relocalize. Wait for `Relocation verified`.
 3. Drive the robot past each QR marker. Each new marker is added as a waypoint.
-4. Press `d` to lock the list and start autonomous patrol.
+4. Press `d` to lock the list and start autonomous patrol. A pre-patrol safety check runs first (see below).
 5. Stop the run when finished. The goal in progress at that moment is excluded from analysis.
 
-### CSV logs
+### Metrics CSVs
 
-Each `keyDemo` start writes two CSV files to `/home/unitree/keydemo_logs/`, named with the start time:
+Each `keyDemo` start writes four CSV files to `/home/unitree/metrics/session_YYYYmmdd_HHMMSS/`:
 
-- `nav_events_YYYYmmdd_HHMMSS.csv`: one row per navigation event (`dispatch`, `dwell_start`, `dwell_reset`, `pending`, `arrived`, `timeout`, `nav_call_failed`, `stopped`, `loop_complete`) with the robot pose and distance to the target waypoint.
-- `qr_detections_YYYYmmdd_HHMMSS.csv`: one row per decoded QR frame with the robot's SLAM pose and `phase` (`teaching`, `patrol`, `locked_idle`).
+| File | One row per | Contents |
+|---|---|---|
+| `pose_trace.csv` | SLAM pose message (~10 Hz) | Full pose, target waypoint, `measuring` flag |
+| `qr_events.csv` | Decoded QR frame | Pose, `phase` (`teaching`, `patrol`, `locked_idle`), `event_type` (`first_added`, `first_locked`, `repeat`, `repeat_no_station`), station gating columns |
+| `nav_events.csv` | Navigation event | `dispatch`, `dwell_start`, `dwell_reset`, `pending`, `arrived`, `timeout`, `nav_call_failed`, `stopped`, `measure_start`, `measure_end`, `measure_aborted`, `loop_complete`, with goal, robot pose, distance and elapsed time |
+| `session_summary.csv` | Session event | `session_start`, `key_press`, `relocation`, `waypoint_added`, `waypoint_rejected`, `preflight_*`, `patrol_start`, `patrol_end`, `health` (every 30 s), `safety_warn`, `safety_stop`, `session_end` |
 
-Both files carry the same patrol columns:
+Every file starts with the same patrol columns:
 
 | Column | Meaning |
 |---|---|
+| `timestamp_ns` | Wall-clock time in nanoseconds since the epoch |
 | `patrol_id` | Increments each time `d` is pressed (0 = no patrol started yet) |
 | `loop_id` | Pass through the circuit, starting at 1 (0 = not patrolling) |
 | `visit_in_loop` | Position in the circuit order, e.g. A, B, C, B gives 1 to 4 (0 = not patrolling) |
 | `visits_per_loop` | Length of the circuit order (4 for three waypoints, 2 for two) |
-| `goal_seq`, `waypoint_idx` | Goal sequence number and target waypoint, matching the `[NAV]` console lines |
+| `goal_seq` | Goal sequence number, matching the `[NAV]` console lines |
 
-A QR row is tagged with the goal being executed when the frame was decoded. Rows are flushed immediately, so the files are complete after Ctrl+C. Console `[NAV]` and `[QR DETECTED]` lines also end with a tag such as `[patrol 1 loop 2 visit 3/4]`.
+The number of waypoints does not need to be known in advance: the circuit is built from the waypoint list when `d` is pressed. A QR row is tagged with the goal being executed when the frame was decoded. `pose_trace.csv` is flushed every 20 rows (about 2 s); the other files are flushed on every row, so they are complete after Ctrl+C. Console `[NAV]` and `[QR DETECTED]` lines also end with a tag such as `[patrol 1 loop 2 visit 3/4]`.
+
+### Station gating
+
+During a patrol, a QR sighting only counts as a station record when the robot is within 0.5 m of that marker's registered waypoint (`STATION_GATE_RADIUS_M`). Every sighting is still written to `qr_events.csv`, with `station_dist_m`, `at_station`, `nearest_station_idx` and `nearest_station_dist_m`, so en route sightings can still be analysed. Only station sightings update the marker's `lastPose` in `qr_poses.json`, which also records `stationHits` and `offStationHits`. During the teaching pass there is no gating: the waypoint follows the marker as before.
+
+### Measurement dwell
+
+With a second argument, the robot holds still for that many seconds after every arrival (stations visited twice per loop, such as B in A, B, C, B, are measured twice). The dwell is marked by `measure_start` and `measure_end` rows in `nav_events.csv` and `[MEASURE] START` / `[MEASURE] END` console lines. `measure_end` records the actual duration, the largest drift from the starting position, and `stationary=0` if the robot drifted more than 0.1 m (`MEASURE_MAX_DRIFT_M`). A stop during the dwell is logged as `measure_aborted`. The 3 s arrival dwell is separate and unchanged.
+
+### Safety watcher
+
+`keyDemo` subscribes to `rt/lowstate` and checks battery charge, leg motor temperature and IMU tilt:
+
+| Check | Warning | Stop |
+|---|---|---|
+| Battery charge | 30 % or less | 20 % or less |
+| Hottest leg motor | 65 °C or more | 75 °C or more |
+| Roll or pitch | 0.35 rad (~20°) or more | 0.60 rad (~34°) or more, or a non-finite IMU reading |
+| Low-state data | older than 2 s | (warning only) |
+
+- **Before a patrol (`d`):** the patrol is refused if any stop limit is already crossed. Warnings are printed but the patrol starts. If no low-state data is arriving, the patrol starts with a warning that it is not monitored.
+- **During a patrol:** a stop limit pauses navigation and ends the patrol (`safety_stop`). Warnings are logged at most every 30 s per reason.
+- **Always:** a `health` row with battery, voltage, current, hottest motor and tilt is written every 30 s.
+
+The limits are constants at the top of `keydemo.cpp`; check them against the robot manual. If the Unitree `LowState_` header is not found at build time, the program still builds and runs but prints that nothing is monitored. Build with `-DKEYDEMO_NO_LOWSTATE` to turn the watcher off.
 
 ---
 
@@ -217,8 +255,8 @@ A QR row is tagged with the goal being executed when the frame was decoded. Rows
 | `q` | Start mapping |
 | `w` | End mapping and save the map |
 | `a` | Relocalize, run the relocalization check, and start QR scanning (unlocks the waypoint list) |
-| `s` | Manually add the current pose to the task list |
-| `d` | Lock the waypoint list and start autonomous execution |
+| `s` | Manually add the current pose to the task list (refused if within 0.3 m of an existing waypoint) |
+| `d` | Run the pre-patrol safety check, lock the waypoint list and start autonomous execution |
 | `f` | Clear the task list and QR records (unlocks the list) |
 | `z` | Pause navigation |
 | `x` | Resume navigation |
