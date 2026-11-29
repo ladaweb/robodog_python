@@ -165,6 +165,7 @@ struct PatrolProgress {
     int      visitsPerLoop = 0;
     int      waypointIdx   = -1;    // waypoint currently being navigated to
     uint64_t goalSeq       = 0;
+    bool     atStop        = false; // inside the arrival radius of the target
     bool     measuring     = false; // inside a measurement dwell
 };
 
@@ -220,6 +221,14 @@ static float planarDist(const poseDate &a, const poseDate &b) {
     float dy = a.y - b.y;
     return std::sqrt(dx * dx + dy * dy);
 }
+
+// One QR frame taken while the robot was stopped at the marker's station.
+struct VisitSample {
+    uint64_t ts = 0;
+    poseDate pose;
+    bool     measuring   = false;
+    float    stationDist = 0.0f;
+};
 
 // One QR code. firstPose is the first sighting. lastPose is the latest
 // sighting that counts: every sighting during teaching, and during a patrol
@@ -280,9 +289,9 @@ const std::string QR_POSE_FILE = "/home/unitree/qr_poses.json";
 #define PATROL_COLS "timestamp_ns,patrol_id,loop_id,visit_in_loop,visits_per_loop,goal_seq,"
 
 const char *const POSE_CSV_HEADER =
-    PATROL_COLS "waypoint_idx,measuring,x,y,z,q_x,q_y,q_z,q_w";
+    PATROL_COLS "waypoint_idx,at_stop,measuring,x,y,z,q_x,q_y,q_z,q_w";
 const char *const QR_CSV_HEADER =
-    PATROL_COLS "target_waypoint_idx,measuring,phase,qr_text,event_type,"
+    PATROL_COLS "target_waypoint_idx,at_stop,measuring,phase,qr_text,event_type,"
     "hit_count,task_index,task_list_locked,"
     "station_dist_m,at_station,nearest_station_idx,nearest_station_dist_m,"
     "x,y,z,q_x,q_y,q_z,q_w";
@@ -291,6 +300,13 @@ const char *const NAV_CSV_HEADER =
     "dist_to_goal_m,elapsed_s,detail";
 const char *const SESSION_CSV_HEADER =
     PATROL_COLS "event,detail";
+// One row per marker per station visit: the clean repeatability record.
+const char *const VISIT_CSV_HEADER =
+    PATROL_COLS "waypoint_idx,qr_text,outcome,frames,measuring_frames,"
+    "first_frame_ns,last_frame_ns,"
+    "median_x,median_y,median_z,half_range_x,half_range_y,half_range_z,"
+    "last_x,last_y,last_z,last_q_x,last_q_y,last_q_z,last_q_w,"
+    "median_station_dist_m";
 
 #if KEYDEMO_HAVE_LOWSTATE
 using LowState = ::unitree_go::msg::dds_::LowState_;
@@ -341,6 +357,13 @@ private:
     CsvLog qrCsv;
     CsvLog navCsv;
     CsvLog sessionCsv;
+    CsvLog visitCsv;
+
+    // QR frames collected during the current station visit, per marker.
+    std::mutex visitMutex;
+    uint64_t   visitSeq          = 0;   // goal seq the samples belong to
+    uint64_t   lastFinalizedSeq  = 0;   // visits already written
+    std::unordered_map<std::string, std::vector<VisitSample>> visitSamples;
 
     // Safety watcher.
     std::mutex        healthMutex;
@@ -364,6 +387,9 @@ private:
     void logSession(const std::string &event, const std::string &detail = "");
 
     void runMeasurementDwell(PatrolProgress pp, const poseDate &goal);
+    void addVisitSample(const PatrolProgress &pp, const std::string &qrText,
+                        const poseDate &pose, float stationDist, uint64_t ts);
+    void finalizeVisit(const PatrolProgress &pp, const char *outcome);
 
     void startSafetyWatcher();
     void stopSafetyWatcher();
@@ -493,6 +519,7 @@ void TestClient::openMetrics() {
         {&qrCsv,      "qr_events.csv",       QR_CSV_HEADER,       1},
         {&navCsv,     "nav_events.csv",      NAV_CSV_HEADER,      1},
         {&sessionCsv, "session_summary.csv", SESSION_CSV_HEADER,  1},
+        {&visitCsv,   "station_visits.csv",  VISIT_CSV_HEADER,    1},
     };
     for (auto &f : files) {
         std::string path = metricsDir + "/" + f.name;
@@ -543,7 +570,8 @@ poseDate TestClient::getCurPose() {
 void TestClient::logPoseTrace(const poseDate &p) {
     PatrolProgress pp = getProgress();
     std::ostringstream row;
-    row << progressCols(pp) << pp.waypointIdx << ',' << (pp.measuring ? 1 : 0) << ','
+    row << progressCols(pp) << pp.waypointIdx << ',' << (pp.atStop ? 1 : 0) << ','
+        << (pp.measuring ? 1 : 0) << ','
         << std::fixed << std::setprecision(4)
         << p.x << ',' << p.y << ',' << p.z << ','
         << p.q_x << ',' << p.q_y << ',' << p.q_z << ',' << p.q_w;
@@ -608,10 +636,12 @@ int TestClient::evaluateHealth(const HealthSnapshot &h, std::string &reason) {
         r << msg;
     };
 
-    if (h.socPct >= 0 && h.socPct <= BATTERY_STOP_SOC_PCT)
+    // soc 0 means the BMS field is not filled in (a robot at a real 0 %
+    // could not stand), so treat it as unknown instead of stopping.
+    if (h.socPct > 0 && h.socPct <= BATTERY_STOP_SOC_PCT)
         add(2, "battery " + std::to_string(h.socPct) + "% <= stop limit " +
                std::to_string(BATTERY_STOP_SOC_PCT) + "%");
-    else if (h.socPct >= 0 && h.socPct <= BATTERY_WARN_SOC_PCT)
+    else if (h.socPct > 0 && h.socPct <= BATTERY_WARN_SOC_PCT)
         add(1, "battery " + std::to_string(h.socPct) + "% <= warn limit " +
                std::to_string(BATTERY_WARN_SOC_PCT) + "%");
 
@@ -857,6 +887,101 @@ void TestClient::runMeasurementDwell(PatrolProgress pp, const poseDate &goal) {
     setProgress(pp);
 }
 
+// Called from the QR thread for a frame taken at the marker's own station
+// while the robot is stopped there. Samples are tied to the goal seq so a
+// frame can never leak into the next visit.
+void TestClient::addVisitSample(const PatrolProgress &pp, const std::string &qrText,
+                                const poseDate &pose, float stationDist, uint64_t ts) {
+    std::lock_guard<std::mutex> lock(visitMutex);
+    if (pp.goalSeq <= lastFinalizedSeq) return;   // visit already written
+    if (pp.goalSeq != visitSeq) {                 // first frame of a new visit
+        visitSamples.clear();
+        visitSeq = pp.goalSeq;
+    }
+    VisitSample s;
+    s.ts          = ts;
+    s.pose        = pose;
+    s.measuring   = pp.measuring;
+    s.stationDist = stationDist;
+    visitSamples[qrText].push_back(s);
+}
+
+// Write one station_visits.csv row for every marker registered at this
+// visit's waypoint. A marker that was not seen gets frames=0.
+void TestClient::finalizeVisit(const PatrolProgress &pp, const char *outcome) {
+    std::vector<std::string> markers;
+    {
+        std::lock_guard<std::mutex> lock(taskMutex);
+        for (const auto &rec : qrPoseList)
+            if (rec.taskIndex == pp.waypointIdx) markers.push_back(rec.qrText);
+    }
+
+    std::unordered_map<std::string, std::vector<VisitSample>> samples;
+    {
+        std::lock_guard<std::mutex> lock(visitMutex);
+        if (visitSeq == pp.goalSeq) samples.swap(visitSamples);
+        visitSamples.clear();
+        lastFinalizedSeq = std::max(lastFinalizedSeq, pp.goalSeq);
+    }
+
+    auto median = [](std::vector<float> v) {
+        std::sort(v.begin(), v.end());
+        size_t n = v.size();
+        return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+    };
+    auto halfRange = [](const std::vector<float> &v) {
+        auto mm = std::minmax_element(v.begin(), v.end());
+        return 0.5f * (*mm.second - *mm.first);
+    };
+
+    for (const auto &qrText : markers) {
+        const std::vector<VisitSample> &s = samples[qrText];
+
+        std::ostringstream row;
+        row << progressCols(pp) << pp.waypointIdx << ',' << csvEscape(qrText) << ','
+            << outcome << ',' << s.size() << ',';
+
+        if (s.empty()) {
+            // measuring_frames, first/last ns, 3 medians, 3 half-ranges,
+            // 7 last-pose fields, median station distance: all empty.
+            row << "0" << std::string(16, ',');
+            visitCsv.writeRow(row.str());
+            std::cout << "\033[33m[VISIT] waypoint " << pp.waypointIdx << " " << qrText
+                      << ": not seen while stopped (" << outcome << ")\033[0m"
+                      << progressTag() << std::endl;
+            continue;
+        }
+
+        std::vector<float> xs, ys, zs, ds;
+        size_t measuringFrames = 0;
+        for (const auto &v : s) {
+            xs.push_back(v.pose.x);
+            ys.push_back(v.pose.y);
+            zs.push_back(v.pose.z);
+            ds.push_back(v.stationDist);
+            if (v.measuring) ++measuringFrames;
+        }
+        const VisitSample &last = s.back();   // last frame in view (Eq. 2)
+
+        row << measuringFrames << ',' << s.front().ts << ',' << last.ts << ','
+            << std::fixed << std::setprecision(4)
+            << median(xs) << ',' << median(ys) << ',' << median(zs) << ','
+            << halfRange(xs) << ',' << halfRange(ys) << ',' << halfRange(zs) << ','
+            << last.pose.x << ',' << last.pose.y << ',' << last.pose.z << ','
+            << last.pose.q_x << ',' << last.pose.q_y << ','
+            << last.pose.q_z << ',' << last.pose.q_w << ','
+            << median(ds);
+        visitCsv.writeRow(row.str());
+
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[VISIT] waypoint " << pp.waypointIdx << " " << qrText << ": "
+            << s.size() << " frames, median x=" << median(xs) << " y=" << median(ys)
+            << " (" << outcome << ")";
+        std::cout << msg.str() << progressTag() << std::endl;
+    }
+}
+
 void TestClient::taskLoopFun(std::promise<void> &prom) {
     std::string data;
     threadControl = true;
@@ -956,6 +1081,8 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
                     std::cout << "[NAV] Robot within " << dist
                               << "m of waypoint " << idx
                               << ", starting dwell timer" << std::endl;
+                    pp.atStop = true;
+                    setProgress(pp);
                     logNavEvent(pp, "dwell_start", goal, p, elapsedS);
                 }
                 auto dwell = std::chrono::duration_cast<std::chrono::seconds>(
@@ -971,6 +1098,8 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
                 if (insideSince != std::chrono::steady_clock::time_point::max()) {
                     std::cout << "[NAV] Robot moved outside " << ARRIVAL_RADIUS_M
                               << "m (dist=" << dist << "m). Reset dwell." << std::endl;
+                    pp.atStop = false;
+                    setProgress(pp);
                     logNavEvent(pp, "dwell_reset", goal, p, elapsedS);
                     insideSince = std::chrono::steady_clock::time_point::max();
                 }
@@ -996,6 +1125,7 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
         if (!threadControl) {
             logNavEvent(pp, "stopped", goal, getCurPose(), goalElapsedS,
                         stopDetail() + ", goal in progress");
+            finalizeVisit(pp, "stopped");
             break;
         }
 
@@ -1017,8 +1147,12 @@ void TestClient::taskLoopFun(std::promise<void> &prom) {
 
         if (arrived && measureSeconds > 0) {
             runMeasurementDwell(pp, goal);
-            if (!threadControl) break;   // measure_aborted row marks the stop
+            if (!threadControl) {        // measure_aborted row marks the stop
+                finalizeVisit(pp, "stopped_during_measurement");
+                break;
+            }
         }
+        finalizeVisit(pp, arrived ? "arrived" : "timeout");
 
         if (pp.visitInLoop == visitsPerLoop) {
             ++loopsCompleted;
@@ -1274,7 +1408,8 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
                           : locked                  ? "locked_idle"
                                                     : "teaching";
         std::ostringstream row;
-        row << progressCols(pp) << pp.waypointIdx << ',' << (pp.measuring ? 1 : 0) << ','
+        row << progressCols(pp) << pp.waypointIdx << ',' << (pp.atStop ? 1 : 0) << ','
+            << (pp.measuring ? 1 : 0) << ','
             << phase << ',' << csvEscape(qrText) << ',' << eventType << ','
             << hitCount << ',' << taskIndex << ',' << (locked ? 1 : 0) << ','
             << std::fixed << std::setprecision(4);
@@ -1318,6 +1453,13 @@ void TestClient::saveOrUpdatePoseForQr(const std::string &qrText) {
             if (counts) {
                 rec.lastPose   = poseSnapshot;
                 rec.lastSeenNs = ts;
+            }
+            // Per-visit record: only frames taken while the robot is
+            // stopped at THIS marker's own station during a patrol.
+            if (hasStation && gate.first && navigationActive.load()) {
+                PatrolProgress pp = getProgress();
+                if (pp.waypointIdx == rec.taskIndex && (pp.atStop || pp.measuring))
+                    addVisitSample(pp, qrText, poseSnapshot, gate.second, ts);
             }
             if (hasStation) {
                 if (gate.first) rec.stationHits += 1;

@@ -199,14 +199,15 @@ Without the second argument (or with `0`) there is no measurement dwell, which m
 
 ### Metrics CSVs
 
-Each `keyDemo` start writes four CSV files to `/home/unitree/metrics/session_YYYYmmdd_HHMMSS/`:
+Each `keyDemo` start writes five CSV files to `/home/unitree/metrics/session_YYYYmmdd_HHMMSS/`:
 
 | File | One row per | Contents |
 |---|---|---|
-| `pose_trace.csv` | SLAM pose message (~10 Hz) | Full pose, target waypoint, `measuring` flag |
+| `pose_trace.csv` | SLAM pose message (~10 Hz) | Full pose, target waypoint, `at_stop` and `measuring` flags |
 | `qr_events.csv` | Decoded QR frame | Pose, `phase` (`teaching`, `patrol`, `locked_idle`), `event_type` (`first_added`, `first_locked`, `repeat`, `repeat_no_station`), station gating columns |
 | `nav_events.csv` | Navigation event | `dispatch`, `dwell_start`, `dwell_reset`, `pending`, `arrived`, `timeout`, `nav_call_failed`, `stopped`, `measure_start`, `measure_end`, `measure_aborted`, `loop_complete`, with goal, robot pose, distance and elapsed time |
 | `session_summary.csv` | Session event | `session_start`, `key_press`, `relocation`, `waypoint_added`, `waypoint_rejected`, `preflight_*`, `patrol_start`, `patrol_end`, `health` (every 30 s), `safety_warn`, `safety_stop`, `session_end` |
+| `station_visits.csv` | Marker per station visit | The clean repeatability record (see below) |
 
 Every file starts with the same patrol columns:
 
@@ -225,6 +226,17 @@ The number of waypoints does not need to be known in advance: the circuit is bui
 
 During a patrol, a QR sighting only counts as a station record when the robot is within 0.5 m of that marker's registered waypoint (`STATION_GATE_RADIUS_M`). Every sighting is still written to `qr_events.csv`, with `station_dist_m`, `at_station`, `nearest_station_idx` and `nearest_station_dist_m`, so en route sightings can still be analysed. Only station sightings update the marker's `lastPose` in `qr_poses.json`, which also records `stationHits` and `offStationHits`. During the teaching pass there is no gating: the waypoint follows the marker as before.
 
+### Station visits (repeatability record)
+
+`station_visits.csv` has one row for each marker at each visit to its own station, so every return to a station gives exactly one reading. Stations visited twice per loop (such as B in A, B, C, B) give two rows per loop, told apart by `visit_in_loop`.
+
+- **Which frames count:** only frames of that marker taken during a patrol while the robot is stopped at the marker's own waypoint, meaning inside the 0.2 m arrival zone or during a measurement dwell, and within the 0.5 m station gate. Glimpses of other markers from a different station are not counted; they stay in `qr_events.csv` only.
+- **Columns:** `frames`, `measuring_frames`, the first and last frame times, the median position (`median_x/y/z`), the spread within the visit (`half_range_x/y/z`), the last-frame pose (`last_*`, the same rule as Eq. 2) and `median_station_dist_m`.
+- **Missed readings:** a marker that was not seen during the visit still gets a row with `frames = 0`.
+- **`outcome`:** `arrived`, `timeout`, `stopped` (operator or safety stop during the goal) or `stopped_during_measurement`. As in the paper, analyse only `arrived` rows; the goal in progress at the stop is excluded.
+
+Computing Eq. 3 over the `arrived` rows of one marker gives the station-grouped repeatability directly, one record per return.
+
 ### Measurement dwell
 
 With a second argument, the robot holds still for that many seconds after every arrival (stations visited twice per loop, such as B in A, B, C, B, are measured twice). The dwell is marked by `measure_start` and `measure_end` rows in `nav_events.csv` and `[MEASURE] START` / `[MEASURE] END` console lines. `measure_end` records the actual duration, the largest drift from the starting position, and `stationary=0` if the robot drifted more than 0.1 m (`MEASURE_MAX_DRIFT_M`). A stop during the dwell is logged as `measure_aborted`. The 3 s arrival dwell is separate and unchanged.
@@ -235,7 +247,7 @@ With a second argument, the robot holds still for that many seconds after every 
 
 | Check | Warning | Stop |
 |---|---|---|
-| Battery charge | 30 % or less | 20 % or less |
+| Battery charge | 30 % or less | 20 % or less (a reading of 0 % is treated as unknown) |
 | Hottest leg motor | 65 °C or more | 75 °C or more |
 | Roll or pitch | 0.35 rad (~20°) or more | 0.60 rad (~34°) or more, or a non-finite IMU reading |
 | Low-state data | older than 2 s | (warning only) |
