@@ -1,5 +1,32 @@
 # Autonomous Robotic Inspection with a Quadruped Robot
 
+**A quadruped robot that patrols nuclear engineering labs on its own, returning to QR-marked inspection points within centimeters, built as the foundation for repeatable robotic radiation surveys.**
+
+![C++](https://img.shields.io/badge/C++-00599C?logo=cplusplus&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
+![OpenCV](https://img.shields.io/badge/OpenCV-5C3EE8?logo=opencv&logoColor=white)
+![ROS 2](https://img.shields.io/badge/ROS_2-Foxy-22314E?logo=ros&logoColor=white)
+![CMake](https://img.shields.io/badge/CMake-064F8C?logo=cmake&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Jetson%20Orin%20Nano-76B900?logo=nvidia&logoColor=white)
+
+▶️ **Demo recording:** [`research/demos/demo_2026-01-19.webm`](research/demos/demo_2026-01-19.webm)
+
+## Highlights
+
+- **Field-tested autonomy:** deployed in two University of Michigan nuclear engineering laboratories; **47 of 47** navigation goals reached on reused LiDAR SLAM maps with zero remapping.
+- **Measured precision, not just completion:** waypoint return repeatability of **±1.2 to 4.3 cm**; found robot standoff geometry to be the main error source and turned it into a station-gating rule.
+- **Robust under planner failure:** every goal stayed alive while 47% of the motion planner's quadratic programming problems were infeasible.
+- **Transfers without tuning:** moved to a structurally different facility with no parameter changes, holding patrol loop period within 0.9%.
+- **Real-time C++ on the robot:** multithreaded operation layer decodes QR markers from a live H.264 camera stream, anchors each one to a SLAM pose, and runs locked waypoint patrols, all onboard an embedded GPU computer over DDS middleware.
+- **Safety built in:** relocalization check before any motion, plus a watcher on battery, motor temperature and tilt that refuses or stops a patrol.
+- **Reproducible data:** every run writes structured CSV logs (poses, QR events, navigation events, station visits) that the paper's numbers are traced back to, across 23,000+ processed camera frames.
+
+## Tech stack
+
+C++17 · Python · OpenCV · GStreamer (H.264 over UDP multicast) · CycloneDDS · ROS 2 Foxy · CMake · LiDAR SLAM (A* global planning, QP local planning) · Gazebo · Linux networking · NVIDIA Jetson Orin Nano · Unitree Go2 EDU · Hesai XT16 LiDAR
+
+---
+
 Code, logs, and setup notes for autonomous inspection with a **Unitree Go2 EDU** quadruped robot in GPS-denied, cluttered indoor environments. The robot navigates on a saved LiDAR SLAM map and uses QR codes as named inspection waypoints. Each QR detection is paired with the robot's SLAM pose, so the same targets can be revisited and the consistency of the logged pose can be measured.
 
 This repository supports the paper:
